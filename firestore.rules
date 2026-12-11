@@ -1,0 +1,255 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function profilePath(uid) { return /databases/$(database)/documents/userProfiles/$(uid); }
+    function claimPath(kind, key) { return path('/databases/' + database + '/documents/' + kind + '/k_' + key); }
+    function profileExists(uid) { return exists(profilePath(uid)); }
+    function profile(uid) { return get(profilePath(uid)).data; }
+    function isAdmin() { return signedIn() && profileExists(request.auth.uid) && profile(request.auth.uid).isAdmin == true; }
+    function normalized(value) {
+      return value.lower().replace('^\\s+|\\s+$', '').replace('\\s+', ' ');
+    }
+    function claimMatches(kind, key, uid) {
+      return existsAfter(claimPath(kind, key)) && getAfter(claimPath(kind, key)).data.uid == uid;
+    }
+    function scanPath(uid, tileId) {
+      return path('/databases/' + database + '/documents/scans/' + uid + '_' + tileId);
+    }
+    function personPath(uid, targetId) {
+      return path('/databases/' + database + '/documents/cardPeople/' + uid + '_' + targetId);
+    }
+    function validScan(scanId) {
+      let targetId = request.resource.data.scannedUserId;
+      let cardPath = /databases/$(database)/documents/bingoCards/$(request.auth.uid);
+      let beforeCard = get(cardPath).data;
+      let afterCard = getAfter(cardPath).data;
+      let game = get(/databases/$(database)/documents/gameState/bingo).data;
+      let targetProfile = get(profilePath(targetId)).data;
+      return request.resource.data.keys().hasAll(['scannerId', 'scannedUserId', 'promptText', 'isMandatory', 'createdAt', 'tileId']) &&
+        request.resource.data.scannerId == request.auth.uid &&
+        targetId is string && targetId != request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        scanId == request.auth.uid + '_' + request.resource.data.tileId &&
+        afterCard.completedTileIds.hasAny([request.resource.data.tileId]) &&
+        afterCard.tilePromptMap[request.resource.data.tileId] == request.resource.data.promptText &&
+        afterCard.tileKindMap[request.resource.data.tileId] in ['mandatory', 'random'] &&
+        afterCard.tileCompletionMap[request.resource.data.tileId] == true &&
+        afterCard.tileScannedUserMap[request.resource.data.tileId] == targetId &&
+        afterCard.lastCompletedTileId == request.resource.data.tileId &&
+        afterCard.lastScannedUserId == targetId &&
+        existsAfter(personPath(request.auth.uid, targetId)) &&
+        request.resource.data.isMandatory == (afterCard.tileKindMap[request.resource.data.tileId] == 'mandatory') &&
+        request.resource.data.scannedUserAlias == targetProfile.alias &&
+        request.resource.data.scannedUserName == targetProfile.fullName &&
+        request.resource.data.scannedUserSection == targetProfile.section &&
+        (!request.resource.data.isMandatory || beforeCard.completedTileIds.hasAll(beforeCard.mandatoryTileIds)) &&
+        game.isLocked != true;
+    }
+    function votingOpen() {
+      let path = /databases/$(database)/documents/votingSettings/main;
+      return !exists(path) || (
+        get(path).data.isOpen == true &&
+        (get(path).data.closesAt == null || request.time < get(path).data.closesAt)
+      );
+    }
+
+    match /userProfiles/{uid} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == uid &&
+        request.resource.data.uid == uid &&
+        request.resource.data.isAdmin == false &&
+        request.resource.data.fullName is string && request.resource.data.fullName.size() > 0 &&
+        request.resource.data.section is string && request.resource.data.section.size() > 0 &&
+        request.resource.data.alias is string && request.resource.data.alias.size() > 0 &&
+        !request.resource.data.fullName.matches('.*[/\\\\].*') &&
+        !request.resource.data.alias.matches('.*[/\\\\].*') &&
+        request.resource.data.nameKey == normalized(request.resource.data.fullName) &&
+        request.resource.data.aliasKey == normalized(request.resource.data.alias) &&
+        claimMatches('nameClaims', request.resource.data.nameKey, uid) &&
+        claimMatches('aliasClaims', request.resource.data.aliasKey, uid);
+      allow update: if signedIn() && request.auth.uid == uid &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.email == resource.data.email &&
+        request.resource.data.isAdmin == resource.data.isAdmin &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.fullName is string && request.resource.data.fullName.size() > 0 &&
+        request.resource.data.section is string && request.resource.data.section.size() > 0 &&
+        request.resource.data.alias is string && request.resource.data.alias.size() > 0 &&
+        !request.resource.data.fullName.matches('.*[/\\\\].*') &&
+        !request.resource.data.alias.matches('.*[/\\\\].*') &&
+        request.resource.data.nameKey == normalized(request.resource.data.fullName) &&
+        request.resource.data.aliasKey == normalized(request.resource.data.alias) &&
+        claimMatches('nameClaims', request.resource.data.nameKey, uid) &&
+        claimMatches('aliasClaims', request.resource.data.aliasKey, uid) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'fullName', 'nameKey', 'section', 'alias', 'aliasKey', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Claim reads power inline availability errors. The claim is keyed by normalized text.
+    match /nameClaims/{key} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.resource.data.uid == request.auth.uid &&
+        request.resource.data.key == normalized(getAfter(profilePath(request.auth.uid)).data.fullName) &&
+        key == 'k_' + request.resource.data.key &&
+        getAfter(profilePath(request.auth.uid)).data.nameKey == request.resource.data.key;
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid &&
+        getAfter(profilePath(request.auth.uid)).data.nameKey != resource.data.key;
+    }
+    match /aliasClaims/{key} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.resource.data.uid == request.auth.uid &&
+        request.resource.data.key == normalized(getAfter(profilePath(request.auth.uid)).data.alias) &&
+        key == 'k_' + request.resource.data.key &&
+        getAfter(profilePath(request.auth.uid)).data.aliasKey == request.resource.data.key;
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid &&
+        getAfter(profilePath(request.auth.uid)).data.aliasKey != resource.data.key;
+    }
+
+    match /bingoCards/{uid} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == uid &&
+        getAfter(profilePath(uid)).data.uid == uid &&
+        request.resource.data.uid == uid && request.resource.data.tiles.size() == 9 &&
+        request.resource.data.completedCount == 1 &&
+        request.resource.data.completedTileIds == ['free'] &&
+        request.resource.data.scannedUserIds.size() == 0 &&
+        request.resource.data.tilePromptMap.keys().size() == 9 &&
+        request.resource.data.tileKindMap.keys().size() == 9 &&
+        request.resource.data.tileCompletionMap.keys().size() == 9 &&
+        request.resource.data.tileCompletionMap.free == true &&
+        request.resource.data.tileCompletionMap['m-0'] == false &&
+        request.resource.data.tileCompletionMap['m-1'] == false &&
+        request.resource.data.tileCompletionMap['m-2'] == false &&
+        request.resource.data.tileCompletionMap['m-3'] == false &&
+        request.resource.data.tileCompletionMap['r-0'] == false &&
+        request.resource.data.tileCompletionMap['r-1'] == false &&
+        request.resource.data.tileCompletionMap['r-2'] == false &&
+        request.resource.data.tileCompletionMap['r-3'] == false &&
+        request.resource.data.tileScannedUserMap.keys().size() == 9 &&
+        request.resource.data.tileScannedUserMap.free == null &&
+        request.resource.data.tileScannedUserMap['m-0'] == null &&
+        request.resource.data.tileScannedUserMap['m-1'] == null &&
+        request.resource.data.tileScannedUserMap['m-2'] == null &&
+        request.resource.data.tileScannedUserMap['m-3'] == null &&
+        request.resource.data.tileScannedUserMap['r-0'] == null &&
+        request.resource.data.tileScannedUserMap['r-1'] == null &&
+        request.resource.data.tileScannedUserMap['r-2'] == null &&
+        request.resource.data.tileScannedUserMap['r-3'] == null &&
+        request.resource.data.mandatoryTileIds.size() == 4 &&
+        request.resource.data.mandatoryTileIds.hasAll(['m-0', 'm-1', 'm-2', 'm-3']) &&
+        request.resource.data.tilePromptMap.keys().hasAll(['free', 'm-0', 'm-1', 'm-2', 'm-3', 'r-0', 'r-1', 'r-2', 'r-3']) &&
+        request.resource.data.tileKindMap['free'] == 'free' &&
+        request.resource.data.tileKindMap['m-0'] == 'mandatory' && request.resource.data.tileKindMap['m-1'] == 'mandatory' &&
+        request.resource.data.tileKindMap['m-2'] == 'mandatory' && request.resource.data.tileKindMap['m-3'] == 'mandatory' &&
+        request.resource.data.tileKindMap['r-0'] == 'random' && request.resource.data.tileKindMap['r-1'] == 'random' &&
+        request.resource.data.tileKindMap['r-2'] == 'random' && request.resource.data.tileKindMap['r-3'] == 'random' &&
+        request.resource.data.lastCompletedTileId == null && request.resource.data.lastScannedUserId == null;
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'tileCompletionMap', 'tileScannedUserMap', 'completedCount', 'completedTileIds', 'scannedUserIds', 'lastCompletedTileId', 'lastScannedUserId', 'updatedAt'
+        ]) &&
+        request.resource.data.completedCount == resource.data.completedCount + 1 &&
+        request.resource.data.completedTileIds.size() == resource.data.completedTileIds.size() + 1 &&
+        request.resource.data.completedTileIds.hasAll(resource.data.completedTileIds) &&
+        request.resource.data.lastCompletedTileId is string &&
+        request.resource.data.tileKindMap[request.resource.data.lastCompletedTileId] in ['mandatory', 'random'] &&
+        request.resource.data.tileCompletionMap.diff(resource.data.tileCompletionMap).affectedKeys().size() == 1 &&
+        request.resource.data.tileCompletionMap.diff(resource.data.tileCompletionMap).affectedKeys().hasOnly([request.resource.data.lastCompletedTileId]) &&
+        resource.data.tileCompletionMap[request.resource.data.lastCompletedTileId] == false &&
+        request.resource.data.tileCompletionMap[request.resource.data.lastCompletedTileId] == true &&
+        request.resource.data.tileScannedUserMap.diff(resource.data.tileScannedUserMap).affectedKeys().size() == 1 &&
+        request.resource.data.tileScannedUserMap.diff(resource.data.tileScannedUserMap).affectedKeys().hasOnly([request.resource.data.lastCompletedTileId]) &&
+        resource.data.tileScannedUserMap[request.resource.data.lastCompletedTileId] == null &&
+        request.resource.data.tileScannedUserMap[request.resource.data.lastCompletedTileId] == request.resource.data.lastScannedUserId &&
+        !resource.data.completedTileIds.hasAny([request.resource.data.lastCompletedTileId]) &&
+        request.resource.data.completedTileIds.hasAny([request.resource.data.lastCompletedTileId]) &&
+        request.resource.data.scannedUserIds.size() == resource.data.scannedUserIds.size() + 1 &&
+        request.resource.data.scannedUserIds.hasAll(resource.data.scannedUserIds) &&
+        request.resource.data.lastScannedUserId is string &&
+        !resource.data.scannedUserIds.hasAny([request.resource.data.lastScannedUserId]) &&
+        request.resource.data.scannedUserIds.hasAny([request.resource.data.lastScannedUserId]) &&
+        request.resource.data.completedCount == request.resource.data.completedTileIds.size() &&
+        existsAfter(scanPath(uid, request.resource.data.lastCompletedTileId)) &&
+        getAfter(scanPath(uid, request.resource.data.lastCompletedTileId)).data.scannedUserId == request.resource.data.lastScannedUserId &&
+        existsAfter(personPath(uid, request.resource.data.lastScannedUserId)) &&
+        get(/databases/$(database)/documents/gameState/bingo).data.isLocked != true);
+      allow delete: if isAdmin();
+    }
+
+    match /scans/{scanId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && validScan(scanId);
+      allow delete: if isAdmin();
+      allow update: if false;
+    }
+
+    match /cardPeople/{personKey} {
+      allow read: if signedIn() && (personKey.matches('^' + request.auth.uid + '_.*') || isAdmin());
+      allow create: if signedIn() && request.resource.data.scannerId == request.auth.uid &&
+        request.resource.data.scannedUserId != request.auth.uid &&
+        profileExists(request.resource.data.scannedUserId) &&
+        personKey == request.auth.uid + '_' + request.resource.data.scannedUserId &&
+        request.resource.data.createdAt == request.time &&
+        !exists(/databases/$(database)/documents/cardPeople/$(personKey)) &&
+        getAfter(/databases/$(database)/documents/bingoCards/$(request.auth.uid)).data.scannedUserIds.hasAny([request.resource.data.scannedUserId]) &&
+        !get(/databases/$(database)/documents/bingoCards/$(request.auth.uid)).data.scannedUserIds.hasAny([request.resource.data.scannedUserId]) &&
+        getAfter(/databases/$(database)/documents/bingoCards/$(request.auth.uid)).data.lastScannedUserId == request.resource.data.scannedUserId &&
+        existsAfter(scanPath(request.auth.uid, getAfter(/databases/$(database)/documents/bingoCards/$(request.auth.uid)).data.lastCompletedTileId)) &&
+        get(/databases/$(database)/documents/gameState/bingo).data.isLocked != true;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    match /gameState/{gameId} {
+      allow read: if signedIn();
+      allow create: if isAdmin() || (signedIn() && gameId == 'bingo' &&
+        request.resource.data.winnerId == null && request.resource.data.isLocked == false &&
+        request.resource.data.winnerName == null && request.resource.data.winnerAlias == null);
+      allow update: if isAdmin() || (signedIn() && gameId == 'bingo' &&
+        resource.data.winnerId == null && request.resource.data.winnerId == request.auth.uid &&
+        request.resource.data.isLocked == true &&
+        getAfter(/databases/$(database)/documents/bingoCards/$(request.auth.uid)).data.completedCount == 9 &&
+        request.resource.data.winnerName == profile(request.auth.uid).fullName &&
+        request.resource.data.winnerAlias == profile(request.auth.uid).alias);
+      allow delete: if isAdmin();
+    }
+
+    match /gameConfig/{configId} {
+      allow read: if signedIn();
+      allow write: if isAdmin() && configId == 'bingo' &&
+        request.resource.data.mandatoryPrompts.size() == 4 && request.resource.data.randomPrompts.size() >= 4;
+    }
+
+    match /categories/{categoryId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+    match /votingSettings/{settingsId} {
+      allow read: if signedIn();
+      allow write: if isAdmin() && settingsId == 'main';
+    }
+    match /votes/{voteId} {
+      allow read: if signedIn() && (
+        isAdmin() || resource.data.voterUid == request.auth.uid ||
+        !exists(/databases/$(database)/documents/votingSettings/main) ||
+        get(/databases/$(database)/documents/votingSettings/main).data.showCounts == true
+      );
+      allow create, update: if signedIn() && votingOpen() &&
+        request.resource.data.keys().hasOnly(['categoryId', 'voterUid', 'nomineeUid', 'updatedAt']) &&
+        request.resource.data.categoryId is string && request.resource.data.voterUid == request.auth.uid &&
+        request.resource.data.nomineeUid is string && request.resource.data.nomineeUid != request.auth.uid &&
+        voteId == request.resource.data.categoryId + '_' + request.auth.uid &&
+        request.resource.data.updatedAt == request.time &&
+        profileExists(request.resource.data.nomineeUid) &&
+        exists(/databases/$(database)/documents/categories/$(request.resource.data.categoryId)) &&
+        get(/databases/$(database)/documents/categories/$(request.resource.data.categoryId)).data.active == true;
+      allow delete: if isAdmin();
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}
